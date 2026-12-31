@@ -20,6 +20,33 @@ generation uses the GPU at a time. Responses include the usual OpenAI
 fields plus a `ferrous` block with `latency_s` and `decode_tok_s`
 parsed from the CLI telemetry.
 
+## Loop mode
+
+The model itself does not loop, so the wrapper can: enable **Loop
+mode** in the web UI Settings, or send a non-standard `loop` field
+(plain OpenAI clients simply omit it):
+
+```json
+{"messages":[{"role":"user","content":"Explain tides"}],
+ "loop":{"mode":"refine","max_iterations":3}}
+```
+
+- `refine` (default): the model re-reads its own draft each pass,
+  checking correctness/completeness and returning an improved complete
+  answer. It stops early when the model signals `LOOP_DONE` or returns
+  the draft unchanged. Refine passes run at temperature capped to 0.7.
+- `continue`: if a reply hits the `max_tokens` cap, the wrapper
+  automatically asks the model to continue where it stopped and
+  concatenates the chunks, until it finishes or the pass cap is hit.
+
+`"loop": true` means refine × 3; flat `loop_mode` /
+`loop_max_iterations` fields also work. Passes are capped at 8, each
+pass is a full model reload, and `usage` plus the `ferrous` telemetry
+sum every pass. The response reports `ferrous.loop`
+(`enabled`, `mode`, `iterations`, `max_iterations`,
+`stopped_reason`). In the web UI, **Stop** aborts waiting for a reply;
+the server may still finish the current pass in the background.
+
 ## Configuration
 
 All configuration is via environment variables; nothing machine-specific

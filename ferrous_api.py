@@ -33,6 +33,16 @@ machine-specific is hard-coded:
 Generation defaults (when a request omits them): temperature 0.7,
 max_tokens 2048 (capped at half a small FERROUS_CTX), hard cap 4096.
 
+Loop mode (non-standard extension, ignored by plain OpenAI clients):
+send `"loop": true` or `"loop": {"mode": "refine"|"continue",
+"max_iterations": 3}` (flat `loop_mode` / `loop_max_iterations` also
+work). "refine" re-runs the model over its own draft, checking and
+improving it each pass, stopping early on a LOOP_DONE marker or an
+unchanged draft. "continue" automatically continues a reply that hit
+the token cap, concatenating chunks. Iterations are capped at 8,
+usage/telemetry in the response sum every pass, and the result is
+reported under `ferrous.loop`.
+
 Pure standard library; no dependencies.
 """
 
@@ -55,6 +65,9 @@ MAX_TOKENS_CAP = 4096
 # Pre-filled in the web UI; also a good FERROUS_SYSTEM_PROMPT value.
 # High temperature + no system prompt made the model ramble into long
 # essays that hit the old 1024-token cap mid-sentence.
+LOOP_DEFAULT_ITERATIONS = 3
+LOOP_MAX_ITERATIONS = 8
+LOOP_MODES = ("refine", "continue")
 DEFAULT_SYSTEM_PROMPT = (
     "Be clear, accurate and concise. Finish every section; if the topic "
     "is large, cover it briefly rather than cutting off mid-thought. "
@@ -433,6 +446,63 @@ def validate_request(req):
         raise ValidationError("stop sequences are not supported", "stop",
                               "unsupported_parameter")
 
+    # Loop mode extension: bool, object, and/or flat fields.
+    loop_raw = req.get("loop", False)
+    loop_enabled = False
+    loop_mode = "refine"
+    loop_iterations = LOOP_DEFAULT_ITERATIONS
+    if isinstance(loop_raw, bool):
+        loop_enabled = loop_raw
+    elif isinstance(loop_raw, dict):
+        unknown = set(loop_raw) - {"enabled", "mode", "max_iterations",
+                                   "iterations"}
+        if unknown:
+            raise ValidationError(
+                "unsupported loop field", "loop", "unsupported_parameter")
+        enabled = loop_raw.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValidationError("loop.enabled must be a boolean",
+                                  "loop.enabled")
+        loop_enabled = enabled
+        if "mode" in loop_raw:
+            loop_mode = loop_raw["mode"]
+        iters = loop_raw.get("max_iterations", loop_raw.get("iterations"))
+        if ("max_iterations" in loop_raw and "iterations" in loop_raw
+                and loop_raw["max_iterations"] != loop_raw["iterations"]):
+            raise ValidationError(
+                "loop.max_iterations and loop.iterations must agree",
+                "loop.max_iterations")
+        if iters is not None:
+            loop_iterations = iters
+    else:
+        raise ValidationError(
+            "loop must be a boolean or an object", "loop")
+    if "loop_mode" in req:
+        if req["loop_mode"] != loop_mode and isinstance(loop_raw, dict) \
+                and "mode" in loop_raw:
+            raise ValidationError(
+                "loop_mode and loop.mode must agree", "loop_mode")
+        loop_mode = req["loop_mode"]
+        loop_enabled = True
+    if "loop_max_iterations" in req:
+        if (req["loop_max_iterations"] != loop_iterations
+                and isinstance(loop_raw, dict)
+                and ("max_iterations" in loop_raw
+                     or "iterations" in loop_raw)):
+            raise ValidationError(
+                "loop_max_iterations and loop.max_iterations must agree",
+                "loop_max_iterations")
+        loop_iterations = req["loop_max_iterations"]
+        loop_enabled = True
+    if not isinstance(loop_mode, str) or loop_mode not in LOOP_MODES:
+        raise ValidationError(
+            "loop mode must be 'refine' or 'continue'", "loop.mode")
+    if (not _is_int(loop_iterations)
+            or not 1 <= loop_iterations <= LOOP_MAX_ITERATIONS):
+        raise ValidationError(
+            f"loop max_iterations must be an integer between 1 and "
+            f"{LOOP_MAX_ITERATIONS}", "loop.max_iterations")
+
     return {
         "model": model.strip(),
         "messages": messages,
@@ -444,6 +514,8 @@ def validate_request(req):
         "stream": stream,
         "include_usage": include_usage,
         "trimmed_messages": trimmed_messages,
+        "loop": {"enabled": loop_enabled, "mode": loop_mode,
+                 "max_iterations": loop_iterations},
     }
 
 
@@ -534,6 +606,187 @@ def run_ferrous(prompt, max_tokens, temperature, top_p, seed):
     return text, parse_telemetry(proc.stderr)
 
 
+
+def _finish_reason(text, tele, max_tokens):
+    completion_tokens = tele.get("completion_tokens", 0)
+    prompt_tokens = tele.get("prompt_tokens", 0)
+    if completion_tokens > 0 and (
+            not text or completion_tokens >= max_tokens - 1
+            or prompt_tokens + completion_tokens >= CTX - 2):
+        return "length"
+    return "stop"
+
+
+def _aggregate_telemetry(teles):
+    """Sum usage across loop passes; speeds are token-weighted."""
+    agg = {}
+    for key in ("prompt_tokens", "completion_tokens",
+                "prompt_eval_ms", "decode_ms"):
+        values = [t[key] for t in teles if t.get(key) is not None]
+        if values:
+            agg[key] = sum(values)
+    # Derive missing durations from reported speeds so weighting works.
+    for tok_key, ms_key, speed_key in (
+            ("prompt_tokens", "prompt_eval_ms", "prompt_tok_s"),
+            ("completion_tokens", "decode_ms", "decode_tok_s")):
+        if ms_key not in agg:
+            ms = sum(t[tok_key] / t[speed_key] * 1000
+                     for t in teles
+                     if t.get(tok_key) and t.get(speed_key))
+            if ms:
+                agg[ms_key] = ms
+    if agg.get("decode_ms"):
+        agg["decode_tok_s"] = round(
+            agg.get("completion_tokens", 0) / (agg["decode_ms"] / 1000), 2)
+    if agg.get("prompt_eval_ms"):
+        agg["prompt_tok_s"] = round(
+            agg.get("prompt_tokens", 0) / (agg["prompt_eval_ms"] / 1000), 2)
+    for key in ("prompt_eval_ms", "decode_ms"):
+        if key in agg:
+            agg[key] = round(agg[key], 2)
+    return agg
+
+
+def _loop_base_messages(messages):
+    """System/developer turns + latest user turn: the loop's focus."""
+    base = [m for m in messages if m["role"] in ("system", "developer")]
+    users = [m for m in messages if m["role"] == "user"]
+    if users:
+        base.append(users[-1])
+    return base
+
+
+def _clip_middle(text, limit=14000):
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    return text[:head] + "\n[... middle omitted ...]\n" + text[-(limit-head):]
+
+
+def generate_loop(opts):
+    """Run one generation, or loop passes when loop mode is enabled.
+
+    Returns (text, aggregated_telemetry, finish_reason, loop_info,
+    trimmed_messages). Each pass is a full CLI invocation (the model
+    reloads), so loop mode trades latency for a checked/continued
+    reply. Refine passes run at temperature capped to 0.7.
+    """
+    loop = opts.get("loop") or {"enabled": False, "mode": "refine",
+                                 "max_iterations": 1}
+    max_iterations = loop["max_iterations"] if loop["enabled"] else 1
+    mode = loop["mode"]
+    teles = []
+    trimmed_total = opts.get("trimmed_messages", 0)
+    text = ""
+    finish = "stop"
+    stopped = "single" if max_iterations == 1 else "max_iterations"
+    iterations = 0
+    for i in range(1, max_iterations + 1):
+        if i == 1:
+            prompt = opts["prompt"]
+            temperature = opts["temperature"]
+        else:
+            base = _loop_base_messages(opts["messages"])
+            if mode == "refine":
+                instruction = (
+                    f"Loop pass {i} of {max_iterations}. Check the draft "
+                    "above against the request: correctness, completeness, "
+                    "and clarity. If it is already complete and correct, "
+                    "reply with LOOP_DONE on the first line, then the final "
+                    "answer unchanged. Otherwise reply with only the "
+                    "improved complete final answer. Do not mention the "
+                    "loop, the draft, or your checking.")
+                draft = _clip_middle(text)
+                temperature = min(opts["temperature"], 0.7)
+            else:  # continue
+                tail = text[-120:].replace("\n", "\\n")
+                instruction = (
+                    "The reply above was cut off mid-answer. Its final "
+                    f'characters are: "{tail}". Continue directly from '
+                    "there: your first characters must be the next "
+                    "characters of that same reply. Do not restart, do "
+                    "not repeat any earlier part, do not renumber a list "
+                    "from the beginning, and finish the answer.")
+                draft = text[-12000:]
+                temperature = opts["temperature"]
+            messages = base + [
+                {"role": "assistant", "content": draft},
+                {"role": "user", "content": instruction},
+            ]
+            try:
+                prompt, trimmed = fit_prompt(
+                    messages, flatten_messages(messages),
+                    opts["max_tokens"])
+            except ValidationError:
+                stopped = "context"
+                break
+            trimmed_total += trimmed
+        seed = opts["seed"] + i - 1 if opts["seed"] is not None else None
+        chunk, tele = run_ferrous(
+            prompt, opts["max_tokens"], temperature, opts["top_p"], seed)
+        teles.append(tele)
+        iterations = i
+        finish = _finish_reason(chunk, tele, opts["max_tokens"])
+        if i == 1:
+            text = chunk
+            if not text and tele.get("completion_tokens", 0) == 0:
+                raise EmptyCompletionError("empty completion")
+            if max_iterations == 1:
+                break
+            if mode == "continue" and finish != "length":
+                stopped = "completed"
+                break
+            continue
+        if mode == "refine":
+            done = False
+            if chunk.startswith("LOOP_DONE"):
+                done = True
+                chunk = chunk[len("LOOP_DONE"):].lstrip(" :\n")
+            if not chunk:
+                stopped = "done_marker" if done else "empty_iteration"
+                finish = "stop" if done else finish
+                break
+            unchanged = chunk.strip() == text.strip()
+            text = chunk
+            if done:
+                stopped = "done_marker"
+                finish = "stop"
+                break
+            if unchanged:
+                stopped = "unchanged"
+                finish = "stop"
+                break
+        else:  # continue: concatenate
+            # Small models sometimes restart instead of continuing
+            # (sometimes with literal \\n instead of newlines). If the
+            # chunk repeats the reply's beginning, stop clean rather
+            # than duplicating it.
+            def _norm(t):
+                return " ".join(t.replace("\\n", "\n").split())
+            norm_text, norm_chunk = _norm(text), _norm(chunk)
+            lcp = 0
+            for a, b in zip(norm_text, norm_chunk):
+                if a != b:
+                    break
+                lcp += 1
+            if lcp >= 20:
+                chunk = ""
+            if not chunk:
+                stopped = "empty_iteration"
+                break
+            joiner = " " if (text and chunk[0].isalnum()
+                             and (text[-1].isalnum()
+                                  or text[-1] in ".!?")) else ""
+            text = text + joiner + chunk
+            if finish != "length":
+                stopped = "completed"
+                break
+    info = {"enabled": bool(loop["enabled"] and max_iterations > 1),
+            "mode": mode, "iterations": iterations,
+            "max_iterations": max_iterations, "stopped_reason": stopped}
+    return text, _aggregate_telemetry(teles), finish, info, trimmed_total
+
+
 WEB_UI = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -555,7 +808,7 @@ main{flex:1;overflow-y:auto;padding:24px 18px}.wrap{max-width:880px;margin:0 aut
 .meta{font-size:12px;color:var(--muted);margin-top:7px}.error .bubble{border-color:#6b3038;color:var(--err)}
 footer{border-top:1px solid var(--line);background:rgba(11,15,20,.9);padding:14px 18px 18px}.composer{max-width:880px;margin:0 auto}
 details{margin-bottom:10px;color:var(--muted)}summary{cursor:pointer;font-size:13px;padding:4px 0}.settings{display:grid;grid-template-columns:1fr 150px 150px;gap:12px;margin-top:10px}
-label{font-size:12px;color:var(--muted);display:block}input,textarea{width:100%;margin-top:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:11px;padding:10px 12px;font:inherit;outline:none}input:focus,textarea:focus{border-color:var(--accent)}
+label{font-size:12px;color:var(--muted);display:block}select{width:100%;margin-top:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:11px;padding:10px 12px;font:inherit}input[type=checkbox]{width:auto;margin:0 7px 0 0;accent-color:var(--accent);transform:scale(1.25)}input,textarea{width:100%;margin-top:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:11px;padding:10px 12px;font:inherit;outline:none}input:focus,textarea:focus{border-color:var(--accent)}
 .row{display:flex;gap:10px;align-items:flex-end}.row textarea{resize:none;min-height:52px;max-height:160px;margin:0}
 #send{background:linear-gradient(135deg,var(--accent),#d94f70);border:0;font-weight:800;padding:14px 20px;border-radius:14px;min-width:92px}
 .hint{color:var(--muted);font-size:12px;margin-top:8px;text-align:center}.typing{color:var(--muted)}
@@ -586,6 +839,9 @@ label{font-size:12px;color:var(--muted);display:block}input,textarea{width:100%;
       <label>Temperature <span id="tempVal">0.7</span><input id="temp" type="range" min="0" max="2" step="0.1" value="0.7"></label>
       <label>Max tokens<input id="maxtok" type="number" min="16" max="4096" step="128" value="2048"></label>
       <label>API key (only if configured)<input id="apikey" type="password" autocomplete="off" placeholder="Kept in memory only"></label>
+      <label><input id="loopEnabled" type="checkbox">Loop mode — model checks / continues its own reply</label>
+      <label>Loop type<select id="loopMode"><option value="refine">Refine — review &amp; improve draft</option><option value="continue">Continue — finish truncated replies</option></select></label>
+      <label>Loop passes (max)<input id="loopIters" type="number" min="2" max="8" step="1" value="3"></label>
     </div>
   </details>
   <form class="row" id="form">
@@ -612,7 +868,7 @@ label{font-size:12px;color:var(--muted);display:block}input,textarea{width:100%;
 "use strict";
 const $=id=>document.getElementById(id);
 const chat=$("chat"),main=$("main"),input=$("input"),send=$("send");
-let history=[],busy=false,model="ferrous-local",speedRuns=[];
+let history=[],busy=false,model="ferrous-local",speedRuns=[],controller=null;
 function scroll(){main.scrollTop=main.scrollHeight}
 function add(role,text,meta=""){
   const empty=$("empty"); if(empty)empty.remove();
@@ -642,24 +898,28 @@ async function checkHealth(){
 $("temp").addEventListener("input",e=>{const t=Number(e.target.value);$("tempVal").textContent=t.toFixed(1)+(t>1.2?" — wild, expect nonsense":"")});
 $("clear").addEventListener("click",()=>{if(busy)return;history=[];chat.innerHTML='<section class="empty" id="empty"><h2>Chat with your local model</h2><p>New conversation started.</p></section>';input.focus()});
 input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("form").requestSubmit()}});
+send.addEventListener("click",e=>{if(busy&&controller){e.preventDefault();controller.abort()}});
 $("form").addEventListener("submit",async e=>{
   e.preventDefault(); const text=input.value.trim(); if(!text||busy)return;
-  busy=true;send.disabled=true;send.textContent="…";input.value="";
+  const loopOn=$("loopEnabled").checked;
+  busy=true;send.textContent="Stop";input.value="";controller=new AbortController();
   add("user",text); history.push({role:"user",content:text});
-  const pending=add("assistant","Thinking…"); pending.classList.add("typing");
+  const pending=add("assistant",loopOn?"Looping…":"Thinking…"); pending.classList.add("typing");
   const started=performance.now();
-  setStats({status:"Writing…",time:"0.0s"});
-  const timer=setInterval(()=>{const el=(performance.now()-started)/1000;pending.textContent="Thinking… "+el.toFixed(1)+"s";setStats({time:el.toFixed(1)+"s"})},100);
+  setStats({status:loopOn?"Looping…":"Writing…",time:"0.0s"});
+  const timer=setInterval(()=>{const el=(performance.now()-started)/1000;pending.textContent=(loopOn?"Looping… ":"Thinking… ")+el.toFixed(1)+"s";setStats({time:el.toFixed(1)+"s"})},100);
   try{
     const messages=[];
     const system=$("system").value.trim(); if(system)messages.push({role:"system",content:system});
     messages.push(...history.slice(-20));
     const headers={"Content-Type":"application/json"};
     const key=$("apikey").value.trim(); if(key)headers.Authorization="Bearer "+key;
-    const r=await fetch("/v1/chat/completions",{method:"POST",headers,body:JSON.stringify({
-      model,messages,temperature:Number($("temp").value),
-      max_tokens:Math.max(16,Math.min(4096,Number($("maxtok").value)||2048))
-    })});
+    const payload={model,messages,temperature:Number($("temp").value),
+      max_tokens:Math.max(16,Math.min(4096,Number($("maxtok").value)||2048))};
+    if(loopOn)payload.loop={mode:$("loopMode").value,
+      max_iterations:Math.max(2,Math.min(8,Number($("loopIters").value)||3))};
+    const r=await fetch("/v1/chat/completions",{method:"POST",headers,
+      signal:controller.signal,body:JSON.stringify(payload)});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error((d.error&&d.error.message)||("HTTP "+r.status));
     const reply=(d.choices&&d.choices[0]&&d.choices[0].message&&d.choices[0].message.content)||"";
@@ -688,14 +948,21 @@ $("form").addEventListener("submit",async e=>{
     bits.push(fmt(charsSec,0)+" chars/s",fmt(wordsMin,0)+" words/min");
     if(f.prompt_tok_s!=null)bits.push(fmt(f.prompt_tok_s,1)+" tok/s prompt");
     if(f.latency_s!=null)bits.push(fmt(f.latency_s,2)+"s total");
+    if(f.loop&&f.loop.enabled)bits.push("loop "+f.loop.mode+" ×"+f.loop.iterations+" ("+f.loop.stopped_reason+")");
     if(u.total_tokens)bits.push(u.total_tokens+" tokens");
     const m=document.createElement("div");m.className="meta";m.textContent=bits.join(" · ");pending.appendChild(m);
   }catch(err){
     history.pop();
-    pending.parentElement.classList.add("error");pending.classList.remove("typing");
-    pending.textContent="Error: "+err.message;setStats({status:"Error"});
+    pending.classList.remove("typing");
+    if(err.name==="AbortError"){
+      pending.textContent="Stopped. The server may finish the current pass in the background.";
+      setStats({status:"Stopped"});
+    }else{
+      pending.parentElement.classList.add("error");
+      pending.textContent="Error: "+err.message;setStats({status:"Error"});
+    }
   }finally{
-    clearInterval(timer);busy=false;send.disabled=false;send.textContent="Send";scroll();input.focus();
+    clearInterval(timer);busy=false;controller=null;send.textContent="Send";scroll();input.focus();
   }
 });
 checkHealth(); setInterval(checkHealth,30000); input.focus();
@@ -902,10 +1169,8 @@ class Handler(BaseHTTPRequestHandler):
 
         t0 = time.time()
         try:
-            text, tele = run_ferrous(
-                opts["prompt"], opts["max_tokens"], opts["temperature"],
-                opts["top_p"], opts["seed"],
-            )
+            text, tele, finish_reason, loop_info, trimmed_total = \
+                generate_loop(opts)
         except subprocess.TimeoutExpired:
             return self._send_error(
                 504, "generation timed out", err_code="generation_timeout",
@@ -914,6 +1179,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_error(
                 400, str(exc), param="messages",
                 err_code="context_length_exceeded")
+        except EmptyCompletionError:
+            return self._send_error(
+                502, "model returned an empty completion",
+                err_code="empty_completion", err_type="server_error")
         except BusyError:
             return self._send_error(
                 503, "another generation is still running; retry shortly",
@@ -932,10 +1201,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_error(
                 502, "model returned an empty completion",
                 err_code="empty_completion", err_type="server_error")
-        # Empty visible text with tokens spent (e.g. all <think>) = length.
-        finish_reason = ("length" if completion_tokens > 0 and (
-            not text or completion_tokens >= opts["max_tokens"] - 1
-            or prompt_tokens + completion_tokens >= CTX - 2) else "stop")
         usage = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -964,7 +1229,8 @@ class Handler(BaseHTTPRequestHandler):
                 "decode_ms": tele.get("decode_ms"),
                 "output_chars": len(text),
                 "output_words": len(text.split()),
-                "trimmed_messages": opts.get("trimmed_messages", 0),
+                "trimmed_messages": trimmed_total,
+                "loop": loop_info,
                 "ctx": CTX,
             },
         })

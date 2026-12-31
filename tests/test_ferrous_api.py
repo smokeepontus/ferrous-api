@@ -200,6 +200,9 @@ class TestHTTP(unittest.TestCase):
             self.assertIn(b'max="4096"', data)           # token cap
             self.assertIn(b"Be clear, accurate and concise", data)
             self.assertIn(b"/v1/chat/completions", data)
+            self.assertIn(b'id="loopEnabled"', data)
+            self.assertIn(b'id="loopMode"', data)
+            self.assertIn(b'id="loopIters"', data)
             header_map = {k.lower(): v for k, v in headers}
             self.assertIn("text/html", header_map["content-type"])
             self.assertIn("default-src 'none'",
@@ -373,6 +376,115 @@ class TestContextFit(unittest.TestCase):
         with mock.patch.object(api.subprocess,"run",return_value=proc):
             with self.assertRaises(api.ContextLengthError):
                 api.run_ferrous("hi",8,0.0,None,None)
+
+
+class TestLoopMode(unittest.TestCase):
+    def test_loop_validation_forms(self):
+        opts=api.validate_request(valid(loop=True))
+        self.assertEqual(opts["loop"],{"enabled":True,"mode":"refine","max_iterations":3})
+        opts=api.validate_request(valid(loop={"mode":"continue","max_iterations":5}))
+        self.assertEqual(opts["loop"]["mode"],"continue")
+        self.assertEqual(opts["loop"]["max_iterations"],5)
+        opts=api.validate_request(valid(loop_mode="continue",loop_max_iterations=2))
+        self.assertTrue(opts["loop"]["enabled"])
+        opts=api.validate_request(valid())
+        self.assertFalse(opts["loop"]["enabled"])
+        for bad in (valid(loop="yes"),valid(loop={"mode":"spin"}),
+                    valid(loop={"max_iterations":0}),
+                    valid(loop={"max_iterations":9}),
+                    valid(loop={"max_iterations":"3"}),
+                    valid(loop={"bogus":1}),
+                    valid(loop={"mode":"refine"},loop_mode="continue")):
+            with self.assertRaises(api.ValidationError):
+                api.validate_request(bad)
+
+    def _post(self, body, fake):
+        # Reuse TestHTTP server machinery via a fresh instance harness.
+        import http.client as hc
+        server=ThreadingHTTPServer(("127.0.0.1",0),api.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True); t.start()
+        try:
+            with mock.patch.object(api,"run_ferrous",fake):
+                conn=hc.HTTPConnection("127.0.0.1",server.server_address[1],timeout=5)
+                conn.request("POST","/v1/chat/completions",
+                             body=json.dumps(body),
+                             headers={"Content-Type":"application/json"})
+                resp=conn.getresponse(); data=resp.read(); conn.close()
+                return resp.status,json.loads(data)
+        finally:
+            server.shutdown(); server.server_close()
+
+    def test_refine_loop_stops_on_done_marker(self):
+        fake=mock.Mock(side_effect=[
+            ("draft answer",{"prompt_tokens":5,"completion_tokens":4,
+                             "decode_ms":100.0,"prompt_eval_ms":50.0}),
+            ("LOOP_DONE\nBetter final",{"prompt_tokens":9,"completion_tokens":3,
+                             "decode_ms":100.0,"prompt_eval_ms":50.0}),
+        ])
+        status,payload=self._post(valid(loop=True),fake)
+        self.assertEqual(status,200,payload)
+        self.assertEqual(payload["choices"][0]["message"]["content"],"Better final")
+        self.assertEqual(payload["usage"]["total_tokens"],21)
+        loop=payload["ferrous"]["loop"]
+        self.assertTrue(loop["enabled"]); self.assertEqual(loop["iterations"],2)
+        self.assertEqual(loop["stopped_reason"],"done_marker")
+        # Second pass prompt carries the draft and the loop instruction.
+        second_prompt=fake.call_args_list[1].args[0]
+        self.assertIn("draft answer",second_prompt)
+        self.assertIn("LOOP_DONE",second_prompt)
+
+    def test_refine_loop_max_iterations(self):
+        fake=mock.Mock(side_effect=[
+            (f"draft {i}",{"prompt_tokens":1,"completion_tokens":2})
+            for i in range(3)])
+        status,payload=self._post(
+            valid(loop={"mode":"refine","max_iterations":3}),fake)
+        self.assertEqual(status,200,payload)
+        self.assertEqual(payload["choices"][0]["message"]["content"],"draft 2")
+        self.assertEqual(payload["ferrous"]["loop"]["stopped_reason"],
+                         "max_iterations")
+
+    def test_continue_loop_concatenates_truncated(self):
+        fake=mock.Mock(side_effect=[
+            ("part one",{"prompt_tokens":5,"completion_tokens":8}),
+            ("part two",{"prompt_tokens":7,"completion_tokens":2}),
+        ])
+        status,payload=self._post(
+            valid(max_tokens=8,loop={"mode":"continue","max_iterations":4}),
+            fake)
+        self.assertEqual(status,200,payload)
+        self.assertEqual(payload["choices"][0]["message"]["content"],
+                         "part one part two")
+        self.assertEqual(payload["choices"][0]["finish_reason"],"stop")
+        self.assertEqual(payload["ferrous"]["loop"]["stopped_reason"],
+                         "completed")
+        self.assertEqual(payload["ferrous"]["loop"]["iterations"],2)
+
+    def test_continue_loop_noop_when_complete(self):
+        fake=mock.Mock(return_value=("done",{"prompt_tokens":5,
+                                             "completion_tokens":2}))
+        status,payload=self._post(
+            valid(loop={"mode":"continue","max_iterations":4}),fake)
+        self.assertEqual(status,200,payload)
+        self.assertEqual(fake.call_count,1)
+        self.assertEqual(payload["ferrous"]["loop"]["stopped_reason"],
+                         "completed")
+
+    def test_continue_loop_strips_restart(self):
+        first="1. one\n2. two\n3. three\n4. four\n5. five"
+        fake=mock.Mock(side_effect=[
+            (first,{"prompt_tokens":5,"completion_tokens":8}),
+            # Restart variant with literal \n instead of newlines.
+            (first.replace("\n","\\n"),
+             {"prompt_tokens":7,"completion_tokens":8}),
+        ])
+        status,payload=self._post(
+            valid(max_tokens=8,loop={"mode":"continue","max_iterations":4}),
+            fake)
+        self.assertEqual(status,200,payload)
+        self.assertEqual(payload["choices"][0]["message"]["content"],first)
+        self.assertEqual(payload["ferrous"]["loop"]["stopped_reason"],
+                         "empty_iteration")
 
 
 if __name__ == "__main__":
