@@ -833,7 +833,7 @@ label{font-size:12px;color:var(--muted);display:block}select{width:100%;margin-t
 </div></main>
 <footer><div class="composer">
   <details>
-    <summary>Settings</summary>
+    <summary>Settings — best preset loaded</summary>
     <div class="settings">
       <label>System prompt<input id="system" value="Be clear, accurate and concise. Finish every section; if the topic is large, cover it briefly rather than cutting off mid-thought. Do not invent terms, numbers or citations." placeholder="Optional — clear it for no system prompt"></label>
       <label>Temperature <span id="tempVal">0.7</span><input id="temp" type="range" min="0" max="2" step="0.1" value="0.7"></label>
@@ -841,7 +841,8 @@ label{font-size:12px;color:var(--muted);display:block}select{width:100%;margin-t
       <label>API key (only if configured)<input id="apikey" type="password" autocomplete="off" placeholder="Kept in memory only"></label>
       <label><input id="loopEnabled" type="checkbox">Loop mode — model checks / continues its own reply</label>
       <label>Loop type<select id="loopMode"><option value="refine">Refine — review &amp; improve draft</option><option value="continue">Continue — finish truncated replies</option></select></label>
-      <label>Loop passes (max)<input id="loopIters" type="number" min="2" max="8" step="1" value="3"></label>
+      <label>Loop passes (max)<input id="loopIters" type="number" min="2" max="8" step="1" value="2"></label>
+      <div><button id="resetSettings" type="button">Clear settings to default</button><div class="hint" style="text-align:left">Best preset: temp 0.7 · 2048 tokens · loop off (×2 if enabled)</div></div>
     </div>
   </details>
   <form class="row" id="form">
@@ -895,7 +896,12 @@ async function checkHealth(){
     $("dot").className="dot ok"; $("status").textContent=model+" · online";
   }catch(e){$("dot").className="dot bad";$("status").textContent="API offline";}
 }
-$("temp").addEventListener("input",e=>{const t=Number(e.target.value);$("tempVal").textContent=t.toFixed(1)+(t>1.2?" — wild, expect nonsense":"")});
+const DEFAULT_SETTINGS={system:"Be clear, accurate and concise. Finish every section; if the topic is large, cover it briefly rather than cutting off mid-thought. Do not invent terms, numbers or citations.",temperature:0.7,maxTokens:2048,apiKey:"",loopEnabled:false,loopMode:"refine",loopIters:2};
+function updateTempLabel(){const t=Number($("temp").value);$("tempVal").textContent=t.toFixed(1)+(t>1.2?" — wild, expect nonsense":"")}
+function applyDefaultSettings(){$("system").value=DEFAULT_SETTINGS.system;$("temp").value=DEFAULT_SETTINGS.temperature;$("maxtok").value=DEFAULT_SETTINGS.maxTokens;$("apikey").value=DEFAULT_SETTINGS.apiKey;$("loopEnabled").checked=DEFAULT_SETTINGS.loopEnabled;$("loopMode").value=DEFAULT_SETTINGS.loopMode;$("loopIters").value=DEFAULT_SETTINGS.loopIters;updateTempLabel()}
+$("temp").addEventListener("input",updateTempLabel);
+$("resetSettings").addEventListener("click",()=>{applyDefaultSettings();input.focus()});
+applyDefaultSettings();
 $("clear").addEventListener("click",()=>{if(busy)return;history=[];chat.innerHTML='<section class="empty" id="empty"><h2>Chat with your local model</h2><p>New conversation started.</p></section>';input.focus()});
 input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("form").requestSubmit()}});
 send.addEventListener("click",e=>{if(busy&&controller){e.preventDefault();controller.abort()}});
@@ -917,7 +923,7 @@ $("form").addEventListener("submit",async e=>{
     const payload={model,messages,temperature:Number($("temp").value),
       max_tokens:Math.max(16,Math.min(4096,Number($("maxtok").value)||2048))};
     if(loopOn)payload.loop={mode:$("loopMode").value,
-      max_iterations:Math.max(2,Math.min(8,Number($("loopIters").value)||3))};
+      max_iterations:Math.max(2,Math.min(8,Number($("loopIters").value)||2))};
     const r=await fetch("/v1/chat/completions",{method:"POST",headers,
       signal:controller.signal,body:JSON.stringify(payload)});
     const d=await r.json().catch(()=>({}));

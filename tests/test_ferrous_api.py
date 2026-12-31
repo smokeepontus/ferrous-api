@@ -203,6 +203,12 @@ class TestHTTP(unittest.TestCase):
             self.assertIn(b'id="loopEnabled"', data)
             self.assertIn(b'id="loopMode"', data)
             self.assertIn(b'id="loopIters"', data)
+            self.assertIn(b'id="resetSettings"', data)
+            self.assertIn(b"Clear settings to default", data)
+            self.assertIn(b"DEFAULT_SETTINGS", data)
+            self.assertIn(b"loopEnabled:false", data)
+            self.assertIn(b"loopIters:2", data)
+            self.assertIn(b"applyDefaultSettings();", data)
             header_map = {k.lower(): v for k, v in headers}
             self.assertIn("text/html", header_map["content-type"])
             self.assertIn("default-src 'none'",

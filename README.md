@@ -71,9 +71,13 @@ own paths, and keep the real file out of version control.
 Generation defaults when a request omits them: `temperature` **0.7**,
 `max_tokens` **2048** (at most half of a small `FERROUS_CTX`), hard cap
 **4096**. The web UI pre-fills the same temperature/max-tokens and a
-concise system prompt ("Be clear, accurate and concise…") — high
+concise system prompt ("Be clear, accurate and concise…"), loop mode
+off (refine ×2 if enabled — controlled tests found extra passes gave
+no quality gain on the test model) — high
 temperatures (e.g. 2.0) make small models invent terms and ramble into
-the token cap, so the UI flags anything above 1.2 as wild.
+the token cap, so the UI flags anything above 1.2 as wild. The
+**Clear settings to default** button in Settings restores this best
+preset (and clears any API key typed into the UI).
 
 To expose it on your LAN only, set `FERROUS_HOST` to the machine's LAN
 address (not `0.0.0.0` unless you mean every interface), and consider
