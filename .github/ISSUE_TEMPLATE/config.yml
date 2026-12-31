@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: FerrousLLM upstream
+    url: https://github.com/rohitrppatil9188/ferrous-llm
+    about: Engine bugs, model support and GPU issues belong upstream — this repo only wraps the CLI.

@@ -1,0 +1,61 @@
+name: Bug report
+description: Something in the wrapper doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please redact prompts, API keys and
+        machine-specific paths from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, and what did the wrapper do?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal repro
+      description: A curl command or UI steps that trigger it, if you have one.
+      render: shell
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: "3.12.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: "Arch Linux / Windows 11 / macOS 15"
+  - type: input
+    id: ferrous
+    attributes:
+      label: FerrousLLM version
+      placeholder: "v0.4.1"
+  - type: input
+    id: model
+    attributes:
+      label: Model + quantisation
+      placeholder: "LFM2.5-8B-A1B Q6_K"
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      placeholder: "RTX 3060 Laptop 6 GB"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error response
+      description: Relevant lines only, secrets and prompts removed.
+      render: text

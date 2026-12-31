@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest an improvement within the project's scope
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scope check first: this project is a single-file,
+        standard-library-only local wrapper. Requests that need new
+        runtime dependencies or production-server features are likely
+        out of scope — but make the case anyway.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can't you do today, or what's painful?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: Works with Python standard library only
+        - label: Fits the single-file design
+        - label: I'm willing to help implement or test it
