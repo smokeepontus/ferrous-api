@@ -1,0 +1,92 @@
+# ferrous-api
+
+A small OpenAI-compatible HTTP wrapper around the
+[FerrousLLM](https://github.com/rohitrppatil9188/ferrous-llm) CLI, which
+is terminal-only and has no server mode. Pure Python standard library,
+no dependencies.
+
+## Endpoints
+
+| Method | Path                    | Notes                                  |
+|--------|-------------------------|----------------------------------------|
+| GET    | `/`                     | local web chat interface               |
+| GET    | `/health`               | status, model name, uptime             |
+| GET    | `/v1/models`            | single configured model                |
+| POST   | `/v1/chat/completions`  | OpenAI-style; `stream: true` supported |
+
+Each chat request runs one `ferrous-llm run` invocation, so the model
+reloads per request (a few seconds). Requests are serialised — only one
+generation uses the GPU at a time. Responses include the usual OpenAI
+fields plus a `ferrous` block with `latency_s` and `decode_tok_s`
+parsed from the CLI telemetry.
+
+## Configuration
+
+All configuration is via environment variables; nothing machine-specific
+is hard-coded. Copy `env.example` to your config location, fill in your
+own paths, and keep the real file out of version control.
+
+| Variable            | Default          | Meaning                              |
+|---------------------|------------------|--------------------------------------|
+| `FERROUS_BIN`       | *(required)*     | path to the `ferrous-llm` binary     |
+| `FERROUS_MODEL`     | *(required)*     | path to a GGUF model file            |
+| `FERROUS_HOST`      | `127.0.0.1`      | bind address                         |
+| `FERROUS_PORT`      | `11436`          | bind port                            |
+| `FERROUS_MODEL_NAME`| `ferrous-local`  | name reported via the API            |
+| `FERROUS_CTX`       | `8192`           | context length (prompt + reply)      |
+| `FERROUS_THREADS`   | `0` (auto)       | CPU worker threads                   |
+| `FERROUS_TIMEOUT`   | `300`            | generation timeout sec, `0`=none     |
+| `FERROUS_LOCK_WAIT` | `5`              | seconds to wait for GPU before 503   |
+| `FERROUS_API_KEY`   | *(unset)*        | if set, require a Bearer token       |
+| `FERROUS_THINK`     | `0`              | `1` to allow `<think>` blocks        |
+
+To expose it on your LAN only, set `FERROUS_HOST` to the machine's LAN
+address (not `0.0.0.0` unless you mean every interface), and consider
+setting `FERROUS_API_KEY`. There is no TLS; do not expose this to the
+internet.
+
+## Run
+
+```sh
+cp env.example ~/.config/ferrous-api/env   # then edit paths
+./scripts/start.sh
+# Web interface: http://127.0.0.1:11436/
+curl http://127.0.0.1:11436/health
+curl http://127.0.0.1:11436/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":64}'
+./scripts/stop.sh
+```
+
+`start.sh` loads `~/.config/ferrous-api/env` if present (override with
+`FERROUS_ENV_FILE`), runs the server in the background, and writes a
+pidfile + log under `~/.local/state/ferrous-api/`.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+Note: the FerrousLLM CLI receives the prompt as a `--prompt` argv
+element, so prompt text is visible to local users via `ps`/`/proc`.
+Prompts are capped at 32,000 characters. Streaming emits the completed
+reply as SSE chunks (not incremental tokens); `stream_options.include_usage`
+is supported.
+
+Tests mock the generation call, so no GPU or model is needed. They cover
+request validation (message/content-part shapes, numeric ranges and types,
+unsupported parameters), body-size and content-type limits, auth, streaming,
+and error responses. Invalid requests return OpenAI-style JSON errors with
+HTTP 400/401/404/405/411/413/415 as appropriate; generation failures return
+a generic 500 without leaking local paths or CLI stderr.
+
+## Licence
+
+MIT — see `LICENSE`. FerrousLLM itself is Apache-2.0; this wrapper only
+invokes its binary.
+
+Prompt and reply share the context window. When chat history would
+overflow it, the oldest non-system turns are trimmed automatically
+(`ferrous.trimmed_messages` in the response); a single oversized
+message returns `400 context_length_exceeded` instead of failing.
