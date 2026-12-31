@@ -66,6 +66,29 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(opts["prompt"], "hello")
         self.assertFalse(opts["stream"])
 
+    def test_generation_defaults(self):
+        # Temperature 2.0 + the old 1024 cap produced rambling, truncated
+        # replies; defaults are now 0.7 / 2048 with a 4096 hard cap.
+        opts = api.validate_request(valid())
+        self.assertEqual(opts["temperature"], 0.7)
+        self.assertEqual(opts["max_tokens"], 2048)
+        opts = api.validate_request(valid(max_tokens=4096))
+        self.assertEqual(opts["max_tokens"], 4096)
+        with mock.patch.object(api, "CTX", 1024):
+            opts = api.validate_request(valid())
+            self.assertEqual(opts["max_tokens"], 512)
+
+    def test_default_system_prompt_injection(self):
+        with mock.patch.object(api, "SYSTEM_PROMPT", "be concise"):
+            opts = api.validate_request(valid())
+            self.assertIn("System: be concise", opts["prompt"])
+            # An explicit system message wins; no double injection.
+            opts = api.validate_request(valid(messages=[
+                {"role": "system", "content": "mine"},
+                {"role": "user", "content": "hello"}]))
+            self.assertIn("System: mine", opts["prompt"])
+            self.assertNotIn("be concise", opts["prompt"])
+
     def test_body_must_be_object(self):
         for req in (None, [], "x", 3, True):
             self.assert_invalid(req)
@@ -101,7 +124,7 @@ class TestValidation(unittest.TestCase):
 
     def test_numeric_validation(self):
         for field, bad in [
-            ("max_tokens", 0), ("max_tokens", -1), ("max_tokens", 1025),
+            ("max_tokens", 0), ("max_tokens", -1), ("max_tokens", 4097),
             ("max_tokens", "64"), ("max_tokens", 64.5), ("max_tokens", True),
             ("temperature", -0.1), ("temperature", 2.1),
             ("temperature", "hot"), ("temperature", float("nan")),
@@ -172,6 +195,10 @@ class TestHTTP(unittest.TestCase):
             status, headers, data = self.request("GET", path)
             self.assertEqual(status, 200)
             self.assertIn(b"Ferrous Local", data)
+            self.assertIn(b'value="0.7"', data)          # temperature
+            self.assertIn(b'value="2048"', data)         # max tokens
+            self.assertIn(b'max="4096"', data)           # token cap
+            self.assertIn(b"Be clear, accurate and concise", data)
             self.assertIn(b"/v1/chat/completions", data)
             header_map = {k.lower(): v for k, v in headers}
             self.assertIn("text/html", header_map["content-type"])

@@ -26,6 +26,12 @@ machine-specific is hard-coded:
     FERROUS_LOCK_WAIT  seconds to wait for GPU (default: 5)
     FERROUS_API_KEY    if set, require `Authorization: Bearer <key>`
     FERROUS_THINK      "1" to allow <think> blocks (default: suppress)
+    FERROUS_SYSTEM_PROMPT  default system prompt, used only when a
+                       request carries no system/developer message
+                       (default: unset; the web UI pre-fills its own)
+
+Generation defaults (when a request omits them): temperature 0.7,
+max_tokens 2048 (capped at half a small FERROUS_CTX), hard cap 4096.
 
 Pure standard library; no dependencies.
 """
@@ -41,6 +47,18 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+
+
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_MAX_TOKENS = 2048
+MAX_TOKENS_CAP = 4096
+# Pre-filled in the web UI; also a good FERROUS_SYSTEM_PROMPT value.
+# High temperature + no system prompt made the model ramble into long
+# essays that hit the old 1024-token cap mid-sentence.
+DEFAULT_SYSTEM_PROMPT = (
+    "Be clear, accurate and concise. Finish every section; if the topic "
+    "is large, cover it briefly rather than cutting off mid-thought. "
+    "Do not invent terms, numbers or citations.")
 
 
 class ConfigError(ValueError):
@@ -95,6 +113,9 @@ def _load_config():
     model_name = os.environ.get("FERROUS_MODEL_NAME", "ferrous-local").strip()
     if not model_name or len(model_name) > 200:
         raise ConfigError("FERROUS_MODEL_NAME must be 1-200 characters")
+    system_prompt = os.environ.get("FERROUS_SYSTEM_PROMPT", "").strip()
+    if len(system_prompt) > 4000:
+        raise ConfigError("FERROUS_SYSTEM_PROMPT must be at most 4000 characters")
     return {
         "bin": os.environ.get("FERROUS_BIN", ""),
         "model_path": os.environ.get("FERROUS_MODEL", ""),
@@ -107,6 +128,7 @@ def _load_config():
         "lock_wait": _env_float("FERROUS_LOCK_WAIT", 5.0, 0, 3600),
         "api_key": os.environ.get("FERROUS_API_KEY", ""),
         "think": think_raw in ("1", "true", "yes"),
+        "system_prompt": system_prompt,
     }
 
 
@@ -118,6 +140,7 @@ except ConfigError as exc:  # reported cleanly by main(), import stays safe
         "bin": "", "model_path": "", "host": "127.0.0.1", "port": 11436,
         "model_name": "ferrous-local", "ctx": 8192, "threads": 0,
         "timeout": 300.0, "lock_wait": 5.0, "api_key": "", "think": False,
+        "system_prompt": "",
     }
     _CONFIG_ERROR = str(exc)
 
@@ -132,8 +155,8 @@ TIMEOUT = _CONFIG["timeout"]
 LOCK_WAIT_S = _CONFIG["lock_wait"]
 API_KEY = _CONFIG["api_key"]
 THINK = _CONFIG["think"]
+SYSTEM_PROMPT = _CONFIG["system_prompt"]
 
-MAX_TOKENS_CAP = 1024
 MAX_BODY_BYTES = 1_048_576          # 1 MiB JSON body
 MAX_MESSAGES = 128
 MAX_PROMPT_CHARS = 32_000  # prompt is a CLI argv element; stay under ARG_MAX
@@ -304,6 +327,10 @@ def validate_request(req):
             "model_not_found", status=404)
 
     messages, prompt = validate_messages(req.get("messages"))
+    if SYSTEM_PROMPT and not any(
+            m["role"] in ("system", "developer") for m in messages):
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+        prompt = flatten_messages(messages)
 
     # max_tokens / max_completion_tokens (newer OpenAI name)
     max_tokens = req.get("max_tokens")
@@ -315,7 +342,9 @@ def validate_request(req):
     if max_tokens is None:
         max_tokens = max_completion
     if max_tokens is None:
-        max_tokens = 256
+        # 2048 by default, but never more than half a small context so
+        # omitting max_tokens cannot 400 on a low FERROUS_CTX.
+        max_tokens = min(DEFAULT_MAX_TOKENS, max(256, CTX // 2))
     if not _is_int(max_tokens) or not 1 <= max_tokens <= MAX_TOKENS_CAP:
         raise ValidationError(
             f"max_tokens must be an integer between 1 and {MAX_TOKENS_CAP}",
@@ -323,7 +352,7 @@ def validate_request(req):
 
     prompt, trimmed_messages = fit_prompt(messages, prompt, max_tokens)
 
-    temperature = req.get("temperature", 0.0)
+    temperature = req.get("temperature", DEFAULT_TEMPERATURE)
     if not _is_number(temperature) or not 0 <= temperature <= 2:
         raise ValidationError(
             "temperature must be a number between 0 and 2", "temperature")
@@ -553,9 +582,9 @@ label{font-size:12px;color:var(--muted);display:block}input,textarea{width:100%;
   <details>
     <summary>Settings</summary>
     <div class="settings">
-      <label>System prompt<input id="system" placeholder="Optional — e.g. Be brief and direct"></label>
+      <label>System prompt<input id="system" value="Be clear, accurate and concise. Finish every section; if the topic is large, cover it briefly rather than cutting off mid-thought. Do not invent terms, numbers or citations." placeholder="Optional — clear it for no system prompt"></label>
       <label>Temperature <span id="tempVal">0.7</span><input id="temp" type="range" min="0" max="2" step="0.1" value="0.7"></label>
-      <label>Max tokens<input id="maxtok" type="number" min="16" max="1024" step="16" value="512"></label>
+      <label>Max tokens<input id="maxtok" type="number" min="16" max="4096" step="128" value="2048"></label>
       <label>API key (only if configured)<input id="apikey" type="password" autocomplete="off" placeholder="Kept in memory only"></label>
     </div>
   </details>
@@ -610,7 +639,7 @@ async function checkHealth(){
     $("dot").className="dot ok"; $("status").textContent=model+" · online";
   }catch(e){$("dot").className="dot bad";$("status").textContent="API offline";}
 }
-$("temp").addEventListener("input",e=>$("tempVal").textContent=Number(e.target.value).toFixed(1));
+$("temp").addEventListener("input",e=>{const t=Number(e.target.value);$("tempVal").textContent=t.toFixed(1)+(t>1.2?" — wild, expect nonsense":"")});
 $("clear").addEventListener("click",()=>{if(busy)return;history=[];chat.innerHTML='<section class="empty" id="empty"><h2>Chat with your local model</h2><p>New conversation started.</p></section>';input.focus()});
 input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("form").requestSubmit()}});
 $("form").addEventListener("submit",async e=>{
@@ -629,7 +658,7 @@ $("form").addEventListener("submit",async e=>{
     const key=$("apikey").value.trim(); if(key)headers.Authorization="Bearer "+key;
     const r=await fetch("/v1/chat/completions",{method:"POST",headers,body:JSON.stringify({
       model,messages,temperature:Number($("temp").value),
-      max_tokens:Math.max(16,Math.min(1024,Number($("maxtok").value)||512))
+      max_tokens:Math.max(16,Math.min(4096,Number($("maxtok").value)||2048))
     })});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error((d.error&&d.error.message)||("HTTP "+r.status));
