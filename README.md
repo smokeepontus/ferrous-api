@@ -6,7 +6,6 @@ Python standard library only, no pip installs.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
-[![CI](https://github.com/smokeepontus/ferrous-api/actions/workflows/ci.yml/badge.svg)](https://github.com/smokeepontus/ferrous-api/actions/workflows/ci.yml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](ferrous_api.py)
 [![Single file](https://img.shields.io/badge/single%20file-ferrous__api.py-informational.svg)](ferrous_api.py)
 
@@ -241,7 +240,7 @@ See [`SECURITY.md`](SECURITY.md) for how to report issues.
 - Streaming is post-generation SSE chunks, not incremental tokens
 - No tool calling, vision, embeddings or batching
 - Single-file design: portability over modularity
-- CI runs mocked tests only — no real GPU coverage
+- Tests are mocked — no real GPU coverage in automated runs
 
 ## Roadmap (ideas, no timeline)
 
@@ -260,8 +259,7 @@ python3 -m unittest discover -s tests
 40 tests, mocked generation — no GPU or model needed. They cover
 request validation (message/content-part shapes, numeric ranges and
 types, unsupported parameters), body-size and content-type limits, auth,
-streaming, loop mode and error responses. CI runs them on Python
-3.9–3.12.
+streaming, loop mode and error responses.
 
 ## Contributing
 

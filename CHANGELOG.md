@@ -9,11 +9,10 @@ until then, `main` is the release.
 
 ### Added
 
-- Professional repository polish: CI workflow (Python 3.9–3.13, mocked
-  tests), contributing/security/code-of-conduct docs, issue and pull
-  request templates, editorconfig, and a fuller README (features,
-  quickstart, client example, architecture, benchmarks with caveats,
-  limitations, roadmap).
+- Professional repository polish: contributing/security/code-of-conduct
+  docs, issue and pull request templates, editorconfig/gitattributes,
+  and a fuller README (badges, features, quickstart, client example,
+  architecture, benchmarks with caveats, limitations, roadmap).
 
 ## [0.1.0] - 2027-01-01
 
